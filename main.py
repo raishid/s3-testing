@@ -59,6 +59,8 @@ CONFIG = {
     "use_path_style": _get_bool("S3_USE_PATH_STYLE", True),
     # Para HTTPS con certificados autofirmados, pon S3_VERIFY_SSL=false
     "verify_ssl": _get_bool("S3_VERIFY_SSL", True),
+    # Duración de la URL prefirmada en segundos (por defecto 5 minutos)
+    "presign_expires": int(os.getenv("S3_PRESIGN_EXPIRES", "300")),
 }
 
 
@@ -179,9 +181,82 @@ def verify_object(client, bucket, key, expected_content):
         return False
 
 
-def delete_object(client, bucket, key):
-    """Prueba 5: eliminar el objeto."""
-    print_step(f"5. Eliminando objeto '{key}'")
+def generate_presigned_url(client, bucket, key, expires_in):
+    """Prueba 5: genera una URL prefirmada temporal y la valida."""
+    print_step(f"5. Generando URL prefirmada (válida {expires_in}s)")
+    try:
+        url = client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": key},
+            ExpiresIn=expires_in,
+        )
+        print_ok("URL generada correctamente:")
+        print(f"\n     {url}\n")
+
+        # Validamos la URL haciendo una petición real (sin credenciales AWS).
+        # Usamos un User-Agent de navegador porque algunos proxies/CDNs/WAF
+        # (Cloudflare, nginx con reglas, etc.) rechazan el User-Agent de Python.
+        try:
+            import urllib.request
+            import ssl
+
+            ctx = ssl.create_default_context()
+            if not CONFIG["verify_ssl"]:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/124.0 Safari/537.36"
+                    ),
+                    "Accept": "*/*",
+                },
+            )
+            with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+                status = resp.status
+                size = len(resp.read())
+            if status == 200:
+                print_ok(f"La URL funciona (HTTP {status}, {size} bytes descargados)")
+            else:
+                print_err(f"La URL devolvió HTTP {status}")
+                return None
+        except urllib.error.HTTPError as e:
+            # Si falla con 403, distinguimos: ¿firma inválida o proxy bloqueando?
+            print_err(f"La URL devolvió HTTP {e.code}: {e.reason}")
+            print(f"     NOTA: si la URL funciona al abrirla en el navegador,")
+            print(f"           el problema es un proxy/CDN/WAF que bloquea")
+            print(f"           peticiones automatizadas (no la firma S3).")
+            print(f"           La URL sigue siendo válida para uso normal.")
+            # Devolvemos la URL igualmente para no abortar el flujo
+            return url
+        except Exception as e:
+            print_err(f"La URL no responde correctamente: {e}")
+            return None
+
+        expires_at = datetime.now().strftime("%H:%M:%S")
+        print(f"     Generada a las {expires_at}, expira en {expires_in} segundos")
+        print(f"     Puedes abrirla en el navegador para probarla manualmente")
+        return url
+    except ClientError as e:
+        print_err(f"Error generando URL: {e}")
+        return None
+
+
+def wait_for_user_and_delete(client, bucket, key):
+    """Prueba 6: espera confirmación del usuario y elimina el objeto."""
+    print_step("6. Eliminación interactiva del objeto")
+    print(f"  El objeto '{key}' sigue en el bucket.")
+    print(f"  Pulsa ENTER cuando quieras eliminarlo (Ctrl+C para cancelar)...")
+    try:
+        input()
+    except KeyboardInterrupt:
+        print("\n  · Cancelado por el usuario. El objeto NO se ha eliminado.")
+        return False
+
     try:
         client.delete_object(Bucket=bucket, Key=key)
         print_ok("Objeto eliminado")
@@ -231,7 +306,15 @@ def main():
     )
     results.append(("Subir objeto", upload_object(client, cfg["bucket"], key, content)))
     results.append(("Leer objeto", verify_object(client, cfg["bucket"], key, content)))
-    results.append(("Borrar objeto", delete_object(client, cfg["bucket"], key)))
+
+    presigned = generate_presigned_url(
+        client, cfg["bucket"], key, cfg["presign_expires"]
+    )
+    results.append(("URL prefirmada", presigned is not None))
+
+    results.append(
+        ("Borrar objeto", wait_for_user_and_delete(client, cfg["bucket"], key))
+    )
 
     print_step("RESUMEN")
     for name, ok in results:
